@@ -1,0 +1,118 @@
+name: Retirar Gestor de Franquicias del VPS
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/retirar-vps.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gestor-franquicias-despliegue-prod
+  cancel-in-progress: false
+
+jobs:
+  retirar:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: produccion
+    timeout-minutes: 10
+    steps:
+      - name: Retirar exclusivamente los recursos del proyecto y verificar
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$VPS_HOST"
+          test -n "$VPS_USER"
+          test -n "$VPS_SSH_KEY"
+          test -n "$VPS_KNOWN_HOSTS"
+          [[ "$VPS_HOST" =~ ^[A-Za-z0-9.-]+$ ]]
+          [[ "$VPS_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]
+          umask 077
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$VPS_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"
+          trap 'rm -f "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"' EXIT
+          ssh -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 \
+            -i "$HOME/.ssh/id_ed25519" "$VPS_USER@$VPS_HOST" \
+            'sudo -n bash -s -- "$HOME"' <<'REMOTE'
+          set -Eeuo pipefail
+          [[ "$(id -u)" == 0 ]]
+          remote_home="$1"
+          case "$remote_home" in /root|/home/*) ;; *) echo "HOME inesperado"; exit 1;; esac
+          [[ "$remote_home" != *..* ]]
+          echo "Servicios activos ajenos al proyecto antes de retirar:"
+          docker ps --format '{{.Names}}' | awk '!/^gestor-franquicias-/' | sort
+          for env in dev test stage prod; do
+            project="gestor-franquicias-$env"
+            ids="$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
+            if [[ -n "$ids" ]]; then
+              while IFS= read -r id; do
+                [[ "$id" =~ ^[0-9a-f]+$ ]]
+                docker rm -f "$id"
+              done <<< "$ids"
+            fi
+            if docker container inspect "$project-postgres" >/dev/null 2>&1; then
+              docker rm -f "$project-postgres"
+            fi
+            if docker volume inspect "$project-datos" >/dev/null 2>&1; then
+              docker volume rm "$project-datos"
+            fi
+            if docker network inspect "$project-red" >/dev/null 2>&1; then
+              docker network rm "$project-red"
+            fi
+          done
+          images="$(docker image ls --format '{{.Repository}}:{{.Tag}}' | awk '/^ghcr[.]io\/mangelmorenomoreno\/gestor-franquicias:/ && !/:<none>$/')"
+          if [[ -n "$images" ]]; then
+            while IFS= read -r image; do
+              docker image rm "$image"
+            done <<< "$images"
+          fi
+          rm -rf -- /opt/gestor-franquicias /run/gestor-franquicias-ghcr \
+            "$remote_home/.gestor-franquicias-bootstrap" /root/.gestor-franquicias-bootstrap
+          if command -v ufw >/dev/null 2>&1; then
+            if ufw show added | grep -F '8088/tcp' | grep -Fq 'Gestor Franquicias API'; then
+              ufw --force delete allow 8088/tcp
+            fi
+            if ufw show added | grep -F '8088/tcp' | grep -Fq 'Gestor Franquicias API'; then
+              echo "Regla UFW del proyecto pendiente"; exit 1
+            fi
+          fi
+          for env in dev test stage prod; do
+            project="gestor-franquicias-$env"
+            test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
+            if docker container inspect "$project-postgres" >/dev/null 2>&1; then exit 1; fi
+            if docker volume inspect "$project-datos" >/dev/null 2>&1; then exit 1; fi
+            if docker network inspect "$project-red" >/dev/null 2>&1; then exit 1; fi
+          done
+          test ! -e /opt/gestor-franquicias
+          test ! -e "$remote_home/.gestor-franquicias-bootstrap"
+          test ! -e /root/.gestor-franquicias-bootstrap
+          test ! -e /run/gestor-franquicias-ghcr
+          test -z "$(docker image ls --format '{{.Repository}}' | awk '$0=="ghcr.io/mangelmorenomoreno/gestor-franquicias"')"
+          listeners="$(ss -H -ltn '( sport = :8088 )')"
+          if [[ -n "$listeners" ]]; then
+            echo "Puerto 8088 todavía en escucha; no se detendrá ningún servicio ajeno."
+            exit 1
+          fi
+          echo "Servicios activos ajenos al proyecto después de retirar:"
+          docker ps --format '{{.Names}}' | awk '!/^gestor-franquicias-/' | sort
+          echo "Retiro verificado: API, PostgreSQL, volúmenes, redes, imágenes y archivos del proyecto ausentes."
+          REMOTE
+      - name: Verificar que la API pública no responde
+        env:
+          VPS_PUBLIC_HOST: ${{ vars.VPS_PUBLIC_HOST || '2.25.123.13' }}
+        run: |
+          set -euo pipefail
+          if curl -sS --connect-timeout 4 --max-time 8 -o /dev/null "http://$VPS_PUBLIC_HOST:8088/actuator/health"; then
+            echo "::error::El endpoint público continúa respondiendo"
+            exit 1
+          fi
+          echo "Endpoint público no responde; puerto verificado también por SSH."
